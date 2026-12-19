@@ -1,0 +1,1 @@
+{"name":"Gam1z 游戏管理","short_name":"Gam1z","start_url":"./","display":"standalone","background_color":"#0d0f13","theme_color":"#0d0f13","lang":"zh-CN","scope":"./","icons":[{"src":"icon192.png","sizes":"192x192","type":"image/png"},{"src":"icon512.png","sizes":"512x512","type":"image/png"},{"src":"mask.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}
