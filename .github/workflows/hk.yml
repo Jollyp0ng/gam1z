@@ -1,0 +1,137 @@
+name: 港服会员目录
+on:
+  schedule:
+    - cron: '23 2 * * 2,5'
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/hk.yml'
+      - 'hk.json'
+permissions:
+  contents: write
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - name: 核对港服公开目录
+        run: |
+          test -f hk.json
+          python3 - hk.json <<'PYTHON'
+          """Generate a public, credential-free HK catalogue. Only extract identifiers, names and dates."""
+          import datetime as dt
+          import html
+          import json
+          import re
+          import subprocess
+          import time
+          from pathlib import Path
+
+          PS = 'https://www.playstation.com/bin/imagic/gameslist?locale=zh-hant-hk&categoryList=plus-games-list'
+          NEWS = 'https://www.nintendo.com/hk/topics/'
+          TOPICS = NEWS + '?k=Nintendo%20Classics&p=1'
+          SYSTEMS = ['Family Computer','Super Famicom','Game Boy Advance','Game Boy','Nintendo GameCube','NINTENDO 64','Virtual Boy']
+          TODAY = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+
+          def download(url):
+              return subprocess.check_output(['curl','-fsSL','--proto','=https','--compressed',
+                  '--max-time','30','--max-filesize','4000000','--retry','2',
+                  '-A','Gam1z/1.1 (+https://github.com/Jollyp0ng/gam1z)',url]).decode()
+
+          def short(text):
+              return ' '.join(html.unescape(text).split())[:200]
+
+          def ps_games(data, previous):
+              current = {}
+              for group in json.loads(data):
+                  for g in group['games']:
+                      key = g['productId']
+                      consoles = sorted(set(g['device']) & {'PS4','PS5'})
+                      if not consoles or not re.fullmatch(r'[A-Za-z0-9_-]+',key):
+                          raise ValueError('Unexpected PS platform or product ID')
+                      row = dict(id=key, title=short(g['name']), alt=short(g.get('nameEn') or ''),
+                                 system=' / '.join(consoles),source=str(int(g['conceptId'])))
+                      if not row['title'] or key in current:
+                          raise ValueError('Invalid or duplicate product')
+                      current[key] = row
+              if len(current)<max(200,sum('absent' not in r for r in previous)*0.85):
+                  raise ValueError('Incomplete PS list, retaining previous catalogue')
+              for row in previous:
+                  if row['id'] not in current:
+                      current[row['id']] = {**row,'absent':row.get('absent',TODAY)}
+              return list(current.values())
+
+          def posts(raw):
+              text = raw.replace(r'\"','"')
+              return [(date,slug,title) for title,date,slug in re.findall(
+                  r'"region":"hongkong","title":"([^"]+)","displayDate":"(....-..-..)T.{0,65}?"hongkongSlug":"([A-Za-z0-9]+)"',text)
+                  if 'Nintendo Classics' in title]
+
+          def parse_article(raw,title,slug,date):
+              text = html.unescape(raw.replace(r'\u003c','<').replace(r'\u003e','>').replace(r'\u0026','&'))
+              blocks = [re.sub('<[^>]+>','',s).strip() for s in re.findall(r'<(?:p|h1|h2|h3)\b[^>]*>(.*?)</(?:p|h1|h2|h3)>',text)]
+              found=[]
+              def add(system,joined,names):
+                  dt.date.fromisoformat(joined)
+                  for name in names:
+                      if not name or len(name)>150 or 'Classics' in name: continue
+                      found.append(dict(id=slug+'-'+str(len(found)),title=short(name),system=system,joined=joined,source=slug))
+              for line in blocks:
+                  when = re.search(r'(\d+)月(\d+)日[^。]{0,20}起，新增',line)
+                  if not when: continue
+                  system = next((s for s in SYSTEMS if s.lower() in line[:when.start()].lower()),None)
+                  if not system and 'Virtual Boy' in title: system='Virtual Boy'
+                  if not system: continue
+                  month,day=map(int,when.groups())
+                  year=int(date[:4])+int(date[5:7]=='12' and month==1)
+                  add(system,f'{year:04}-{month:02}-{day:02}',re.findall('《([^》]+)》',line[when.end():].split('。')[0]))
+              if slug=='1YFuFkdhmHah4hX8tR9CGn':
+                  start=blocks.index('服務開始時可遊玩的作品')
+                  for line in blocks[start+1:]:
+                      if line.startswith('※'):break
+                      m=re.fullmatch('(.{1,60})（[^）]+）',line)
+                      if m:add('Virtual Boy','2026-02-17',[m[1].strip('《》')])
+              return found
+
+          def nintendo(previous):
+              entries=list(previous)
+              done={row['source'] for row in entries}
+              articles=posts(download(TOPICS))
+              if not articles: raise ValueError('No Hong Kong announcements')
+              for date,slug,title in articles:
+                  if slug in done or ('新增】' not in title and slug!='1YFuFkdhmHah4hX8tR9CGn'):continue
+                  time.sleep(0.35)
+                  rows=parse_article(download(NEWS+'article/'+slug),title,slug,date)
+                  if not rows: raise ValueError('Please review announcement '+slug)
+                  entries.extend(rows)
+              return sorted(entries,key=lambda r:r['joined'],reverse=True)
+
+          def update(path):
+              old=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+              output=dict(old,version=1)
+              errors=[]
+              for key,fn in [('ps',lambda rows:ps_games(download(PS),rows)),('ns',nintendo)]:
+                  try:
+                      rows=fn(old.get(key,{}).get('rows',[]))
+                      if not rows:raise ValueError('Empty results')
+                      output[key]={'asOf':TODAY,'rows':rows}
+                      print(key,len(rows),TODAY)
+                  except Exception as exc:
+                      print(key,'retained',exc)
+                      errors.append(key)
+              if 'ps' in output and 'ns' in output:
+                  path.write_text(json.dumps(output,ensure_ascii=False,separators=(',',':'))+'\n',encoding='utf-8')
+              if errors: raise SystemExit('Unavailable sources: '+','.join(errors))
+
+          if __name__=='__main__':
+              import sys
+              update(Path(sys.argv[1] if len(sys.argv)>1 else 'public/hk.json'))
+          PYTHON
+      - name: 只提交校验后的目录
+        if: success() || failure()
+        run: |
+          git add -- hk.json
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '更新港服会员目录'
+          git push
